@@ -1679,3 +1679,19 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.multi_modal_projector.linear_1.to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+def test_cohere2_vision_graph_tile_order():
+    """Repacking must move every tile with its image, including empty DP shards."""
+    import torch
+
+    from vllm.model_executor.models.cohere2_vision import _select_vision_tiles
+
+    pixels = torch.arange(6).view(6, 1, 1, 1)
+    counts = torch.tensor([1, 3, 2])
+    batch = _select_vision_tiles(pixels, counts, [2, 0, 1])
+    assert batch["pixel_values"].flatten().tolist() == [4, 5, 0, 1, 2, 3]
+    assert batch["num_patches"].tolist() == [2, 1, 3]
+    empty = _select_vision_tiles(pixels, counts, [])
+    assert empty["pixel_values"].shape == (0, 1, 1, 1)
+    assert empty["num_patches"].numel() == 0

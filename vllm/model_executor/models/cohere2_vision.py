@@ -3,8 +3,9 @@
 # Adapted from vllm/model_executor/models/aya_vision.py
 """Command-A-Vision (Cohere2Vision) multimodal model implementation for vLLM."""
 
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from itertools import accumulate
+from typing import Annotated, Any, Literal
 
 import torch
 from torch import nn
@@ -47,6 +48,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
     SupportsQuant,
@@ -54,10 +56,25 @@ from .interfaces import (
 from .siglip import SiglipVisionModel
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
 )
+
+
+def _select_vision_tiles(
+    pixels: torch.Tensor, counts: torch.Tensor, indices: list[int]
+) -> dict[str, torch.Tensor]:
+    """Keep each image's contiguous tiles together during graph batch sorting."""
+    if indices == list(range(len(counts))):
+        return {"pixel_values": pixels, "num_patches": counts}
+    offsets = list(accumulate(counts.tolist(), initial=0))
+    tiles = [pixels[offsets[i] : offsets[i + 1]] for i in indices]
+    return {
+        "pixel_values": torch.cat(tiles) if tiles else pixels[:0],
+        "num_patches": counts[indices],
+    }
 
 
 class Cohere2VisionImagePixelInputs(TensorSchema):
@@ -312,7 +329,7 @@ class Cohere2VisionMultiModalProcessor(
     dummy_inputs=Cohere2VisionDummyInputsBuilder,
 )
 class Cohere2VisionForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant
+    nn.Module, SupportsEncoderCudaGraph, SupportsMultiModal, SupportsPP, SupportsQuant
 ):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -384,14 +401,11 @@ class Cohere2VisionForConditionalGeneration(
         pixel_values = image_input["pixel_values"]
         num_patches = image_input["num_patches"]
 
-        # Extract visual features
-        image_features = self.vision_tower(pixel_values)
-
-        # Project to text embedding space
-        image_embeds = self.multi_modal_projector(image_features)
-
-        # Split and flatten embeddings per image
+        image_embeds = self._encode_tiles(pixel_values)
         return [e.flatten(0, 2) for e in image_embeds.split(num_patches.tolist())]
+
+    def _encode_tiles(self, pixels: torch.Tensor) -> torch.Tensor:
+        return self.multi_modal_projector(self.vision_tower(pixels))
 
     def _parse_and_validate_image_input(
         self, **kwargs: object
@@ -433,6 +447,106 @@ class Cohere2VisionForConditionalGeneration(
             return []
 
         return self._process_image_input(image_input, **kwargs)
+
+    @property
+    def _tokens_per_tile(self) -> int:
+        cfg = self.config.vision_config
+        return (
+            int(cfg.image_size // cfg.patch_size // self.config.downsample_factor) ** 2
+        )
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        captured = (self.vision_tower, self.multi_modal_projector)
+        enabled = (
+            all(not isinstance(m, StageMissingLayer) for m in captured)
+            and all(p.device.type != "cpu" for m in captured for p in m.parameters())
+            and not any(
+                getattr(layer, "_fp8_dynamic_scale", False)
+                for layer in self.vision_tower.modules()
+            )
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if enabled else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=self.config.text_config.hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        maximum = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min(self._tokens_per_tile, maximum), maximum
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        cfg = self.config.vision_config
+        patches = (cfg.image_size // cfg.patch_size) ** 2
+        return [
+            EncoderItemSpec(
+                input_size=n * patches, output_tokens=n * self._tokens_per_tile
+            )
+            for n in mm_kwargs["num_patches"].tolist()
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        return _select_vision_tiles(
+            mm_kwargs["pixel_values"], mm_kwargs["num_patches"], indices
+        )
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
+
+        tiles = max(1, token_budget // self._tokens_per_tile)
+        size = self.config.vision_config.image_size
+        pixels = torch.zeros((tiles, 3, size, size), device=device, dtype=dtype)
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixels})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
+
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encode_tiles(values["pixel_values"]).flatten(0, 2)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self.encoder_cudagraph_forward(mm_kwargs)
 
     def forward(
         self,
