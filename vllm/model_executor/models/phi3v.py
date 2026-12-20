@@ -15,7 +15,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAlias
 
 import regex as re
@@ -57,10 +57,12 @@ from vllm.multimodal.processing.processor import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .clip import CLIPVisionModel
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
     SupportsQuant,
@@ -68,6 +70,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     _merge_multimodal_embeddings,
     init_vllm_registered_model,
@@ -89,6 +92,31 @@ CLIP_VIT_LARGE_PATCH14_336_CONFIG = CLIPVisionConfig(
     patch_size=14,
     projection_dim=768,
 )
+
+
+def _hd_output_tokens(rows: int, cols: int) -> int:
+    # Each 336px crop yields 12x12 merged patches, plus row separators.
+    return 12 * rows * (12 * cols + 1) + 1 + 12 * 13
+
+
+def _hd_gather_indices(grids: list[tuple[int, int]]) -> list[int]:
+    """Map packed crops to sub-grid rows, global separator and global rows."""
+    # Entries 0 and 1 hold sub_GN and glb_GN. Global crop comes first in input.
+    start = 2
+    indices: list[int] = []
+    for rows, cols in grids:
+        for row in range(rows):
+            for y in range(12):
+                for col in range(cols):
+                    first = start + (1 + row * cols + col) * 144 + y * 12
+                    indices.extend(range(first, first + 12))
+                indices.append(0)
+        indices.append(1)
+        for first in range(start, start + 144, 12):
+            indices.extend(range(first, first + 12))
+            indices.append(0)
+        start += (1 + rows * cols) * 144
+    return indices
 
 
 def _init_img_processor(
@@ -528,7 +556,9 @@ class Phi3VMultiModalProcessor(BaseMultiModalProcessor[Phi3VProcessingInfo]):
     info=Phi3VProcessingInfo,
     dummy_inputs=Phi3VDummyInputsBuilder,
 )
-class Phi3VForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant):
+class Phi3VForCausalLM(
+    nn.Module, SupportsEncoderCudaGraph, SupportsMultiModal, SupportsPP, SupportsQuant
+):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.vision_embed_tokens.wte": "embed_tokens",
@@ -653,6 +683,135 @@ class Phi3VForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant)
             multimodal_embeddings=multimodal_embeddings,
             is_multimodal=_require_is_multimodal(is_multimodal),
         )
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        captured = (self.vision_embed_tokens,)
+        enabled = (
+            all(not isinstance(m, StageMissingLayer) for m in captured)
+            and self.vision_embed_tokens.type_feature == "patch"
+            and self.vision_embed_tokens.hd_transform_order == "sub_glb"
+            and all(p.device.type != "cpu" for m in captured for p in m.parameters())
+            and not any(
+                getattr(layer, "_fp8_dynamic_scale", False)
+                for layer in self.vision_embed_tokens.modules()
+            )
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if enabled else [],
+            buffer_keys=["pixel_values", "gather_idx"],
+            out_hidden_size=self.config.hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        maximum = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min(_hd_output_tokens(1, 1), maximum), maximum
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        return [
+            EncoderItemSpec(
+                input_size=(1 + (h // 336) * (w // 336)) * 576,
+                output_tokens=_hd_output_tokens(h // 336, w // 336),
+            )
+            for h, w in mm_kwargs["image_sizes"].tolist()
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        sizes = mm_kwargs["image_sizes"]
+        if indices == list(range(len(sizes))):
+            return mm_kwargs
+        pixels = mm_kwargs["pixel_values"]
+        return {
+            "pixel_values": [pixels[i] for i in indices],
+            "image_sizes": sizes[indices],
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
+
+        # Every real crop consumes at least 144 output tokens.
+        crops = max(2, token_budget // 144)
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "pixel_values": torch.zeros(
+                    (crops, 3, 336, 336), device=device, dtype=dtype
+                ),
+                "gather_idx": torch.zeros(
+                    token_budget, device=device, dtype=torch.long
+                ),
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
+
+        pixels = mm_kwargs["pixel_values"]
+        grids = [(h // 336, w // 336) for h, w in mm_kwargs["image_sizes"].tolist()]
+        packed = torch.cat([pixels[i][: 1 + h * w] for i, (h, w) in enumerate(grids)])
+        indices = async_tensor_h2d(
+            _hd_gather_indices(grids), dtype=torch.long, device=packed.device
+        )
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": packed, "gather_idx": indices}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        vision = self.vision_embed_tokens
+        features = vision.get_img_features(values["pixel_values"])
+        merged = vision.reshape_hd_patches_2x2merge(features, 1, 1).flatten(0, 2)
+        table = torch.cat(
+            [vision.sub_GN.view(1, -1), vision.glb_GN.view(1, -1), merged]
+        )
+        ordered = table.index_select(0, values["gather_idx"])
+        return vision.img_projection(ordered.to(vision.img_projection[0].weight.dtype))
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        pixels = mm_kwargs["pixel_values"]
+        sizes = mm_kwargs["image_sizes"]
+        if isinstance(pixels, list):
+            return torch.cat(
+                [
+                    self.vision_embed_tokens(p.unsqueeze(0), sizes[i : i + 1])[0]
+                    for i, p in enumerate(pixels)
+                ]
+            )
+        return torch.cat(self.vision_embed_tokens(pixels, sizes))
 
     def forward(
         self,
