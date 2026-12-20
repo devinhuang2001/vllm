@@ -7,7 +7,7 @@ BAGEL is a unified multimodal model for image understanding and generation.
 For vLLM, we focus on the image understanding (vision-to-text) capabilities.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any, Literal, TypeAlias
 
 import torch
@@ -41,6 +41,7 @@ from vllm.utils.tensor_schema import TensorSchema
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -113,6 +114,7 @@ class PositionEmbedding(nn.Module):
 
     def __init__(self, max_num_patch_per_side: int, hidden_size: int):
         super().__init__()
+        self.grid_size = max_num_patch_per_side
         self.hidden_size = hidden_size
 
         # Create learnable 2D position embeddings (frozen sin-cos)
@@ -172,17 +174,11 @@ class PositionEmbedding(nn.Module):
         emb = np.concatenate([emb_sin, emb_cos], axis=1)
         return emb
 
-    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        """Args:
-            position_ids: Flattened position IDs, shape (N,) where each ID
-                         corresponds to a position in the flattened grid
-        Returns:
-            Position embeddings of shape (N, hidden_size)
-
-        """
-        # Ensure position_ids are on the same device as pos_embed
-        position_ids = position_ids.to(self.pos_embed.device)
-        return self.pos_embed[position_ids]
+    def forward(self, side: int) -> torch.Tensor:
+        """Return the top-left patch grid, shared by every image in the batch."""
+        return self.pos_embed.view(self.grid_size, self.grid_size, -1)[
+            :side, :side
+        ].flatten(0, 1)
 
 
 class BagelProcessingInfo(BaseProcessingInfo):
@@ -315,7 +311,7 @@ class BagelMultiModalProcessor(BaseMultiModalProcessor[BagelProcessingInfo]):
     dummy_inputs=BagelDummyInputsBuilder,
 )
 class BagelForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsLoRA, SupportsPP
+    nn.Module, SupportsEncoderCudaGraph, SupportsMultiModal, SupportsLoRA, SupportsPP
 ):
     """BAGEL: A unified multimodal model for image understanding and generation.
 
@@ -432,51 +428,15 @@ class BagelForConditionalGeneration(
         self, image_input: BagelImageInputs
     ) -> tuple[torch.Tensor, ...]:
         """Process image inputs through vision encoder and connector."""
-        pixel_values = image_input["pixel_values"]
+        return tuple(self._encode_images(image_input["pixel_values"]))
 
-        # Handle potential extra batch dimension
-        # Expected shape: (batch_size * num_images, 3, H, W)
-        # But might receive: (batch_size, num_images, 3, H, W)
+    def _encode_images(self, pixel_values: torch.Tensor) -> torch.Tensor:
         if pixel_values.ndim == 5:
-            # Flatten batch and num_images dimensions
-            batch_size, num_images, channels, height, width = pixel_values.shape
-            pixel_values = pixel_values.reshape(
-                batch_size * num_images, channels, height, width
-            )
-
-        # Get vision features from SigLIP
-        # pixel_values shape: (batch_size * num_images, 3, H, W)
-        vision_features = self.vit_model(pixel_values)
-
-        # Pass through connector
-        vision_embeds = self.connector(vision_features)
-
-        # Add position embeddings
-        batch_size, num_patches, hidden_size = vision_embeds.shape
-        patch_size = self.config.vit_config.patch_size
-        image_size = self.config.vit_config.image_size
-
-        # Calculate grid dimensions
-        num_patches_per_side = image_size // patch_size
-
-        # Create flattened position IDs (0 to num_patches-1)
-        # For BAGEL, we use extrapolate mode by default
-        h_coords = torch.arange(num_patches_per_side, device=vision_embeds.device)
-        w_coords = torch.arange(num_patches_per_side, device=vision_embeds.device)
-        position_ids = (
-            h_coords[:, None] * self.config.vit_max_num_patch_per_side + w_coords
-        ).flatten()
-        position_ids = position_ids.unsqueeze(0).expand(batch_size, -1).flatten()
-
-        # Add position embeddings
-        pos_embeds = self.vit_pos_embed(position_ids)
-        pos_embeds = pos_embeds.reshape(batch_size, num_patches, hidden_size)
-        # Ensure pos_embeds are on the same device as vision_embeds
-        pos_embeds = pos_embeds.to(vision_embeds.device)
-        vision_embeds = vision_embeds + pos_embeds
-
-        # Split by image
-        return tuple(vision_embeds)
+            pixel_values = pixel_values.flatten(0, 1)
+        embeddings = self.connector(self.vit_model(pixel_values))
+        cfg = self.config.vit_config
+        positions = self.vit_pos_embed(cfg.image_size // cfg.patch_size)
+        return embeddings + positions.to(embeddings.device)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         """Get multimodal embeddings from input."""
@@ -485,6 +445,111 @@ class BagelForConditionalGeneration(
             return []
 
         return self._process_image_input(image_input)
+
+    @property
+    def _tokens_per_image(self) -> int:
+        cfg = self.config.vit_config
+        return (cfg.image_size // cfg.patch_size) ** 2
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        captured = (self.vit_model, self.connector, self.vit_pos_embed)
+        enabled = (
+            all(not isinstance(m, StageMissingLayer) for m in captured)
+            and all(p.device.type != "cpu" for m in captured for p in m.parameters())
+            and not any(
+                getattr(layer, "_fp8_dynamic_scale", False)
+                for layer in self.vit_model.modules()
+            )
+            and self.vit_pos_embed.pos_embed.device.type != "cpu"
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if enabled else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=self.config.llm_config.hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        maximum = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min(self._tokens_per_image, maximum), maximum
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        pixels = mm_kwargs["pixel_values"]
+        count = pixels.shape[0] * (pixels.shape[1] if pixels.ndim == 5 else 1)
+        tokens = self._tokens_per_image
+        return [
+            EncoderItemSpec(input_size=tokens, output_tokens=tokens)
+            for _ in range(count)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        pixels = mm_kwargs["pixel_values"]
+        if pixels.ndim == 5:
+            pixels = pixels.flatten(0, 1)
+        if indices != list(range(len(pixels))):
+            pixels = (
+                torch.cat([pixels[i : i + 1] for i in indices])
+                if indices
+                else pixels[:0]
+            )
+        return {"pixel_values": pixels}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
+
+        count = max(1, min(max_batch_size, token_budget // self._tokens_per_image))
+        size = self.config.vit_config.image_size
+        pixels = torch.zeros((count, 3, size, size), device=device, dtype=dtype)
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixels})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
+
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encode_images(values["pixel_values"]).flatten(0, 1)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self.encoder_cudagraph_forward(mm_kwargs)
 
     def forward(
         self,
