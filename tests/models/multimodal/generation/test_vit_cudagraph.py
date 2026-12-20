@@ -1679,3 +1679,16 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.multi_modal_projector.linear_1.to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+def test_bagel_position_grid():
+    """The graph grid must preserve the full table stride for smaller images."""
+    import torch
+
+    from vllm.model_executor.models.bagel import PositionEmbedding
+
+    positions = PositionEmbedding(max_num_patch_per_side=4, hidden_size=16)
+    for side in (2, 4):
+        ids = [row * 4 + col for row in range(side) for col in range(side)]
+        expected = positions.pos_embed[ids]
+        torch.testing.assert_close(positions(side), expected, rtol=0, atol=0)
