@@ -1679,3 +1679,31 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.multi_modal_projector.linear_1.to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+def test_phi3v_graph_hd_order():
+    """Reconstruct the eager HD layout for wide, tall and square images."""
+    import torch
+
+    from vllm.model_executor.models.phi3v import _hd_gather_indices, _hd_output_tokens
+
+    grids = [(1, 2), (2, 1), (2, 2)]
+    expected = []
+    start = 2
+    for rows, cols in grids:
+        end = start + (1 + rows * cols) * 144
+        crops = torch.arange(start, end).view(-1, 12, 12)
+        local = crops[1:].view(rows, cols, 12, 12).transpose(1, 2)
+        local = local.reshape(rows * 12, cols * 12)
+        global_crop = crops[0]
+        output = torch.cat(
+            [
+                torch.nn.functional.pad(local, (0, 1)).flatten(),
+                torch.ones(1, dtype=torch.long),
+                torch.nn.functional.pad(global_crop, (0, 1)).flatten(),
+            ]
+        )
+        assert output.numel() == _hd_output_tokens(rows, cols)
+        expected.extend(output.tolist())
+        start = end
+    assert _hd_gather_indices(grids) == expected
